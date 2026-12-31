@@ -31,6 +31,7 @@ function evaluatePassword(pw: string) {
 }
 
 export function RegisterPage() {
+  const [username, setUsername] = useState('');
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -60,7 +61,10 @@ export function RegisterPage() {
     setLoading(true);
     try {
       // 1. Register user on backend (Argon2id hashed on server)
-      const payload: { password: string; login_id?: string } = { password };
+      const payload: { password: string; login_id?: string; username?: string } = { password };
+      if (username.trim()) {
+        payload.username = username.trim();
+      }
       if (loginId.trim()) {
         payload.login_id = loginId.trim();
       }
@@ -72,7 +76,7 @@ export function RegisterPage() {
       // 2. Generate local E2EE keys on client device
       let registeredDeviceId: string | null = null;
       try {
-        const { publicKey: identityPublicKey } = await encryptionService.generateIdentityKeys();
+        const { publicKey: identityPublicKey } = await encryptionService.generateIdentityKeys(user.id);
         const { signedPrekey, signature } = await encryptionService.generateSignedPrekey();
 
         // 3. Register device's public key material with backend (private key never leaves device!)
@@ -182,6 +186,22 @@ export function RegisterPage() {
           {error && <div className="mb-5"><ErrorMessage message={error} /></div>}
 
           <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <div className="flex justify-between items-center mb-1.5">
+                <label className="text-xs font-bold text-[var(--color-text-primary)]">
+                  Username
+                </label>
+                <span className="text-[11px] text-[var(--color-text-secondary)]">Display name (optional)</span>
+              </div>
+              <input
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="How others will see you"
+                className="w-full bg-[var(--color-bg-secondary)] border border-[var(--color-border)] rounded-xl px-4 py-3 text-sm outline-none focus:border-[var(--color-accent)] text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)] transition-colors"
+              />
+            </div>
+
             <div>
               <div className="flex justify-between items-center mb-1.5">
                 <label className="text-xs font-bold text-[var(--color-text-primary)]">

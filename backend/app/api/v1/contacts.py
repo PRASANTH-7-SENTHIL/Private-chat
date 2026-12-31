@@ -6,7 +6,8 @@ from app.api.v1.deps import get_current_user
 from app.models.user import User
 from app.services.contact_service import (
     send_contact_request, get_contact_requests, accept_request,
-    reject_request, get_accepted_contacts, block_contact
+    reject_request, get_accepted_contacts, block_contact,
+    unblock_contact, remove_contact, get_blocked_users,
 )
 from app.schemas.contact import ContactRequestCreate
 
@@ -90,7 +91,43 @@ async def list_contacts(
     current_user: User = Depends(get_current_user),
 ):
     contacts = await get_accepted_contacts(db, current_user.id)
-    return [{"id": str(c.id), "login_id": c.login_id, "status": c.status.value} for c in contacts]
+    return [
+        {
+            "id": str(c.id),
+            "login_id": c.login_id,
+            "username": c.username,
+            "status": c.status.value,
+        }
+        for c in contacts
+    ]
+
+
+@router.get("/blocked")
+async def list_blocked(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    blocked = await get_blocked_users(db, current_user.id)
+    return [
+        {
+            "id": str(u.id),
+            "login_id": u.login_id,
+            "username": u.username,
+            "status": u.status.value,
+        }
+        for u in blocked
+    ]
+
+
+@router.delete("/{contact_id}")
+async def delete_contact(
+    contact_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await remove_contact(db, current_user.id, contact_id)
+    await db.commit()
+    return {"status": "removed"}
 
 
 @router.post("/{contact_id}/block")
@@ -99,6 +136,20 @@ async def block(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    await block_contact(db, current_user.id, contact_id)
+    try:
+        await block_contact(db, current_user.id, contact_id)
+        await db.commit()
+        return {"status": "blocked"}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{contact_id}/unblock")
+async def unblock(
+    contact_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await unblock_contact(db, current_user.id, contact_id)
     await db.commit()
-    return {"status": "blocked"}
+    return {"status": "unblocked"}

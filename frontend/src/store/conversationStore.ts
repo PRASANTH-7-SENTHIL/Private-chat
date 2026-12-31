@@ -26,10 +26,13 @@ export const useConversationStore = create<ConversationStore>((set) => ({
       if (existing.some((m) => (m.client_message_id || m.clientMessageId) === clientMsgId)) {
         return state;
       }
+      const next = [...existing, message].sort(
+        (a, b) => (a.server_sequence || a.serverSequence || 0) - (b.server_sequence || b.serverSequence || 0)
+      );
       return {
         messages: {
           ...state.messages,
-          [conversationId]: [...existing, message],
+          [conversationId]: next,
         },
       };
     }),

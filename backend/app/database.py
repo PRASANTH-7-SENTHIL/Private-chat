@@ -1,5 +1,6 @@
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import NullPool
 from app.config import get_settings
 
 settings = get_settings()
@@ -17,7 +18,13 @@ engine_kwargs = {
     "echo": settings.environment == "development",
 }
 
-if not is_sqlite:
+if is_sqlite:
+    # Avoid QueuePool exhaustion when long-lived WebSocket connections hold sessions on SQLite
+    engine_kwargs.update({
+        "poolclass": NullPool,
+        "connect_args": {"check_same_thread": False, "timeout": 30},
+    })
+else:
     engine_kwargs.update({
         "pool_size": 10,
         "max_overflow": 20,

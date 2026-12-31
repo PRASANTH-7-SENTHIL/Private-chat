@@ -46,3 +46,7 @@ Thumbs.db
 # Logs
 logs/
 *.log
+
+# Local file uploads (do not commit user media)
+backend/uploads/
+uploads/

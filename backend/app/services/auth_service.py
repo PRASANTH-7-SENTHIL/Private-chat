@@ -20,6 +20,7 @@ async def register_user(
     db: AsyncSession,
     password: str,
     login_id: str | None = None,
+    username: str | None = None,
 ) -> tuple[User, str]:
     """Returns (user, raw_login_id)"""
     if login_id is None:
@@ -39,7 +40,7 @@ async def register_user(
             raise ValueError("Login ID already taken")
 
     pw_hash = hash_password(password)
-    user = User(login_id=login_id, password_hash=pw_hash)
+    user = User(login_id=login_id, username=username, password_hash=pw_hash)
     db.add(user)
     await db.flush()
     await db.refresh(user)

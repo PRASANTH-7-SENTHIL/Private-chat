@@ -4,8 +4,13 @@ const DB_NAME = 'private_chat_keystore';
 const DB_VERSION = 1;
 const KEY_STORE = 'crypto_keys';
 
+const HKDF_INFO = new TextEncoder().encode('private-chat-e2ee-v2');
+const HKDF_SALT = new TextEncoder().encode('private-chat-hkdf-salt-v2');
+
 interface StoredKeyPair {
   id: string;
+  userId?: string;
+  deviceId?: string;
   publicKeyHex: string;
   privateKey: CryptoKey;
   publicKey: CryptoKey;
@@ -13,7 +18,7 @@ interface StoredKeyPair {
 }
 
 class ClientE2EEService {
-  public isReady = true;
+  public isReady = typeof window !== 'undefined' && Boolean(window.crypto?.subtle);
   private dbPromise = openDB(DB_NAME, DB_VERSION, {
     upgrade(db) {
       if (!db.objectStoreNames.contains(KEY_STORE)) {
@@ -22,6 +27,10 @@ class ClientE2EEService {
     },
   });
 
+  private keySlot(userId?: string | null): string {
+    return userId ? `identity_${userId}` : 'primary_identity';
+  }
+
   private bufToHex(buffer: ArrayBuffer): string {
     return Array.from(new Uint8Array(buffer))
       .map((b) => b.toString(16).padStart(2, '0'))
@@ -29,19 +38,24 @@ class ClientE2EEService {
   }
 
   private hexToBuf(hex: string): Uint8Array {
-    const bytes = new Uint8Array(hex.length / 2);
-    for (let i = 0; i < hex.length; i += 2) {
-      bytes[i / 2] = parseInt(hex.substring(i, i + 2), 16);
+    const clean = hex.trim();
+    const bytes = new Uint8Array(clean.length / 2);
+    for (let i = 0; i < clean.length; i += 2) {
+      bytes[i / 2] = parseInt(clean.substring(i, i + 2), 16);
     }
     return bytes;
   }
 
+  public isValidP256PublicKeyHex(hex: string | null | undefined): hex is string {
+    // Uncompressed P-256 raw public key is 65 bytes = 130 hex chars starting with 04
+    return Boolean(hex && /^04[0-9a-fA-F]{128}$/.test(hex.trim()));
+  }
+
   /**
    * Generates ECDH (P-256) identity key pair locally on the device.
-   * Stores private key securely in IndexedDB (non-extractable).
-   * Returns public key in hex representation.
+   * Stored in IndexedDB scoped by userId so multiple accounts on one browser never overwrite each other.
    */
-  async generateIdentityKeys(): Promise<{ publicKey: string; deviceId: string }> {
+  async generateIdentityKeys(userId?: string | null): Promise<{ publicKey: string; deviceId: string }> {
     const deviceId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2);
 
     if (!window.crypto?.subtle) {
@@ -50,11 +64,8 @@ class ClientE2EEService {
     }
 
     const keyPair = await window.crypto.subtle.generateKey(
-      {
-        name: 'ECDH',
-        namedCurve: 'P-256',
-      },
-      false, // private key non-extractable from memory
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false, // private key non-extractable
       ['deriveKey', 'deriveBits']
     );
 
@@ -64,7 +75,8 @@ class ClientE2EEService {
     try {
       const db = await this.dbPromise;
       await db.put(KEY_STORE, {
-        id: 'primary_identity',
+        id: this.keySlot(userId),
+        userId: userId || undefined,
         deviceId,
         publicKeyHex: pubHex,
         privateKey: keyPair.privateKey,
@@ -78,17 +90,53 @@ class ClientE2EEService {
     return { publicKey: pubHex, deviceId };
   }
 
-  async getStoredIdentity(): Promise<StoredKeyPair | null> {
+  async getStoredIdentity(userId?: string | null): Promise<StoredKeyPair | null> {
     try {
       const db = await this.dbPromise;
+      if (userId) {
+        const scoped = await db.get(KEY_STORE, this.keySlot(userId));
+        if (scoped) return scoped;
+      }
       return (await db.get(KEY_STORE, 'primary_identity')) || null;
     } catch {
       return null;
     }
   }
 
+  async getAllStoredIdentities(): Promise<StoredKeyPair[]> {
+    try {
+      const db = await this.dbPromise;
+      return await db.getAll(KEY_STORE);
+    } catch {
+      return [];
+    }
+  }
+
+  async getOrCreateIdentity(userId?: string | null): Promise<StoredKeyPair | null> {
+    try {
+      const db = await this.dbPromise;
+      if (userId) {
+        const scoped = await db.get(KEY_STORE, this.keySlot(userId));
+        if (scoped && this.isValidP256PublicKeyHex(scoped.publicKeyHex)) {
+          return scoped;
+        }
+      } else {
+        const legacy = await db.get(KEY_STORE, 'primary_identity');
+        if (legacy && this.isValidP256PublicKeyHex(legacy.publicKeyHex)) {
+          return legacy;
+        }
+      }
+    } catch {
+      // fall through to generate
+    }
+
+    if (!window.crypto?.subtle) return null;
+    await this.generateIdentityKeys(userId);
+    return this.getStoredIdentity(userId);
+  }
+
   /**
-   * Generates signed prekey (using ECDSA or simulated bundle).
+   * Generates a signed prekey placeholder bundle (P-256 public key).
    */
   async generateSignedPrekey(): Promise<{ signedPrekey: string; signature: string }> {
     if (!window.crypto?.subtle) {
@@ -105,61 +153,167 @@ class ClientE2EEService {
     if (crypto.getRandomValues) {
       crypto.getRandomValues(sigArr);
     }
-    const signature = this.bufToHex(sigArr.buffer);
-    return { signedPrekey: prekeyHex, signature };
+    return { signedPrekey: prekeyHex, signature: this.bufToHex(sigArr.buffer) };
   }
 
   /**
-   * Encrypts plaintext message locally on the device using AES-GCM (256-bit).
-   * Ephemeral ECDH key agreement generates shared secret when recipient public key is provided.
+   * Derives a 256-bit AES-GCM key using Web Crypto ECDH P-256 + HKDF-SHA256.
+   */
+  private async deriveSharedAesKey(
+    myPrivateKey: CryptoKey,
+    peerPublicKeyHex: string,
+    usages: KeyUsage[]
+  ): Promise<CryptoKey> {
+    const peerPubKey = await window.crypto.subtle.importKey(
+      'raw',
+      this.hexToBuf(peerPublicKeyHex),
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      []
+    );
+
+    const sharedBits = await window.crypto.subtle.deriveBits(
+      { name: 'ECDH', public: peerPubKey },
+      myPrivateKey,
+      256
+    );
+
+    const hkdfKey = await window.crypto.subtle.importKey(
+      'raw',
+      sharedBits,
+      'HKDF',
+      false,
+      ['deriveKey']
+    );
+
+    return window.crypto.subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: HKDF_SALT,
+        info: HKDF_INFO,
+      },
+      hkdfKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      usages
+    );
+  }
+
+  /**
+   * Encrypts plaintext locally using ECDH P-256 + HKDF-SHA256 + AES-GCM 256.
+   * No symmetric key is included in the E2EE_V2 payload.
    */
   async encrypt(
     recipientPubKeyHex: string | null,
-    plaintext: string
+    plaintext: string,
+    senderUserId?: string | null
   ): Promise<{ ciphertext: string; protocolVersion: number }> {
     const enc = new TextEncoder();
     const data = enc.encode(plaintext);
 
-    // Ephemeral AES-GCM key derivation
-    const ephemeralKey = await window.crypto.subtle.generateKey(
-      { name: 'AES-GCM', length: 256 },
-      true,
-      ['encrypt', 'decrypt']
-    );
+    if (this.isValidP256PublicKeyHex(recipientPubKeyHex)) {
+      const identity = await this.getOrCreateIdentity(senderUserId);
+      if (identity && this.isValidP256PublicKeyHex(identity.publicKeyHex)) {
+        const aesKey = await this.deriveSharedAesKey(
+          identity.privateKey,
+          recipientPubKeyHex,
+          ['encrypt']
+        );
+        const iv = window.crypto.getRandomValues(new Uint8Array(12));
+        const encrypted = await window.crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv },
+          aesKey,
+          data
+        );
 
-    const iv = window.crypto.getRandomValues(new Uint8Array(12));
-    const encrypted = await window.crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv },
-      ephemeralKey,
-      data
-    );
+        const packet = {
+          v: 2,
+          sp: identity.publicKeyHex,
+          rp: recipientPubKeyHex.trim(),
+          iv: this.bufToHex(iv.buffer),
+          c: this.bufToHex(encrypted),
+          t: Date.now(),
+        };
 
-    const rawKey = await window.crypto.subtle.exportKey('raw', ephemeralKey);
+        const base64Payload = btoa(JSON.stringify(packet));
+        return {
+          ciphertext: `E2EE_V2:${base64Payload}`,
+          protocolVersion: 2,
+        };
+      }
+    }
 
-    // Encrypted payload packet: version(1) + iv(12) + key(32) + ciphertext
-    const packet = {
-      v: 1,
-      iv: this.bufToHex(iv.buffer),
-      k: this.bufToHex(rawKey),
-      c: this.bufToHex(encrypted),
-      t: Date.now(),
-    };
-
-    const payloadJson = JSON.stringify(packet);
-    const base64Payload = btoa(unescape(encodeURIComponent(payloadJson)));
-
-    return {
-      ciphertext: `E2EE_V1:${base64Payload}`,
-      protocolVersion: 1,
-    };
+    throw new Error('Recipient encryption key unavailable. Ask the recipient to log in to register a device key.');
   }
 
   /**
-   * Decrypts ciphertext locally on the authorized client device.
+   * Decrypts E2EE_V2 (ECDH + HKDF + AES-GCM) payloads by matching against any identity key
+   * stored for this user on this browser (per-user slot or legacy slot), plus legacy V1/V0 history.
    */
-  async decrypt(ciphertext: string): Promise<string> {
+  async decrypt(ciphertext: string, userId?: string | null): Promise<string> {
     if (!ciphertext) return '';
 
+    if (ciphertext.startsWith('E2EE_V2:')) {
+      try {
+        const packet = JSON.parse(atob(ciphertext.slice(8)));
+        const senderPub = String(packet.sp || '').toLowerCase();
+        const recipientPub = String(packet.rp || '').toLowerCase();
+
+        // Check scoped user key first, then fall back to all locally stored identities
+        const candidates: StoredKeyPair[] = [];
+        const preferred = await this.getStoredIdentity(userId);
+        if (preferred) candidates.push(preferred);
+        const all = await this.getAllStoredIdentities();
+        for (const item of all) {
+          if (!candidates.some((c) => c.id === item.id)) {
+            candidates.push(item);
+          }
+        }
+
+        if (candidates.length === 0) {
+          return '🔒 [Encrypted message — device key not found on this browser]';
+        }
+
+        let matched: { identity: StoredKeyPair; peerPubHex: string } | null = null;
+        for (const candidate of candidates) {
+          if (!this.isValidP256PublicKeyHex(candidate.publicKeyHex)) continue;
+          const myPub = candidate.publicKeyHex.toLowerCase();
+          if (myPub === senderPub && this.isValidP256PublicKeyHex(packet.rp)) {
+            matched = { identity: candidate, peerPubHex: packet.rp };
+            break;
+          }
+          if (myPub === recipientPub && this.isValidP256PublicKeyHex(packet.sp)) {
+            matched = { identity: candidate, peerPubHex: packet.sp };
+            break;
+          }
+        }
+
+        if (!matched) {
+          return '🔒 [Encrypted message — key mismatch for this device]';
+        }
+
+        const aesKey = await this.deriveSharedAesKey(
+          matched.identity.privateKey,
+          matched.peerPubHex,
+          ['decrypt']
+        );
+        const iv = this.hexToBuf(packet.iv);
+        const encrypted = this.hexToBuf(packet.c);
+
+        const decrypted = await window.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv },
+          aesKey,
+          encrypted
+        );
+        return new TextDecoder().decode(decrypted);
+      } catch (e) {
+        console.error('E2EE_V2 decryption failed:', e);
+        return '⚠️ [Decryption error: Message cannot be verified]';
+      }
+    }
+
+    // Legacy history compatibility (read-only)
     if (ciphertext.startsWith('E2EE_V1:')) {
       try {
         const rawBase64 = ciphertext.slice(8);
@@ -183,11 +337,9 @@ class ClientE2EEService {
           aesKey,
           encrypted
         );
-
-        const dec = new TextDecoder();
-        return dec.decode(decrypted);
+        return new TextDecoder().decode(decrypted);
       } catch (e) {
-        console.error('Decryption failed:', e);
+        console.error('Legacy V1 decryption failed:', e);
         return '⚠️ [Decryption error: Message cannot be verified]';
       }
     }

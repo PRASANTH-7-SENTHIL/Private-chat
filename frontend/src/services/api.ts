@@ -91,18 +91,23 @@ api.interceptors.response.use(
 export default api;
 
 export const authApi = {
-  register: (data: { login_id?: string; password: string }) =>
+  register: (data: { username?: string; login_id?: string; password: string }) =>
     api.post('/auth/register', data),
   login: (data: { login_id: string; password: string }) =>
     api.post('/auth/login', data),
   refresh: () => api.post('/auth/refresh'),
   logout: () => api.post('/auth/logout'),
+  logoutAll: () => api.post('/auth/logout-all'),
   getWsTicket: () => api.post<{ ticket: string; expires_in: number }>('/auth/ws-ticket'),
 };
 
 export const usersApi = {
+  me: () => api.get('/users/me'),
+  updateMe: (username: string) => api.patch('/users/me', { username }),
   search: (loginId: string) =>
     api.get(`/users/search?login_id=${encodeURIComponent(loginId)}`),
+  searchQuery: (q: string) =>
+    api.get(`/users/search?q=${encodeURIComponent(q)}`),
 };
 
 export const contactsApi = {
@@ -112,7 +117,10 @@ export const contactsApi = {
   acceptRequest: (id: string) => api.post(`/contacts/requests/${id}/accept`),
   rejectRequest: (id: string) => api.post(`/contacts/requests/${id}/reject`),
   getContacts: () => api.get('/contacts'),
+  removeContact: (id: string) => api.delete(`/contacts/${id}`),
+  getBlocked: () => api.get('/contacts/blocked'),
   blockContact: (id: string) => api.post(`/contacts/${id}/block`),
+  unblockContact: (id: string) => api.post(`/contacts/${id}/unblock`),
 };
 
 export const conversationsApi = {
@@ -134,4 +142,21 @@ export const devicesApi = {
   }) => api.post('/devices', data),
   revoke: (id: string) => api.delete(`/devices/${id}`),
   getKeyBundle: (userId: string) => api.get(`/users/${userId}/key-bundle`),
+};
+
+export const attachmentsApi = {
+  upload: (conversationId: string, file: File) => {
+    const form = new FormData();
+    form.append('conversation_id', conversationId);
+    form.append('file', file);
+    return api.post('/attachments', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
+  downloadUrl: (attachmentId: string) => `${API_BASE}/api/v1/attachments/${attachmentId}`,
+};
+
+export const translateApi = {
+  translate: (text: string, target = 'ta') =>
+    api.post<{ translated: string; target: string }>('/translate', { text, target }),
 };

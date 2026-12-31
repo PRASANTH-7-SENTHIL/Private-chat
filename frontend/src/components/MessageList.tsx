@@ -9,9 +9,19 @@ interface Props {
   onLoadMore?: () => void;
   hasMore?: boolean;
   loading?: boolean;
+  translateToTamil?: boolean;
+  onForward?: (message: Message) => void;
 }
 
-export function MessageList({ messages, currentUserId, onLoadMore, hasMore, loading }: Props) {
+export function MessageList({
+  messages,
+  currentUserId,
+  onLoadMore,
+  hasMore,
+  loading,
+  translateToTamil = false,
+  onForward,
+}: Props) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -56,6 +66,8 @@ export function MessageList({ messages, currentUserId, onLoadMore, hasMore, load
             key={key}
             message={msg}
             isMine={isMine}
+            translateToTamil={translateToTamil}
+            onForward={onForward}
           />
         );
       })}

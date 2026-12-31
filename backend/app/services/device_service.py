@@ -48,9 +48,9 @@ async def get_user_key_bundle(db: AsyncSession, user_id: uuid.UUID) -> dict | No
         select(Device).where(
             Device.user_id == user_id,
             Device.revoked_at.is_(None),
-        ).order_by(Device.created_at.desc())
+        ).order_by(Device.created_at.desc()).limit(1)
     )
-    device = result.scalar_one_or_none()
+    device = result.scalars().first()
     if device is None:
         return None
     return {

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
-from app.models.message import Message
+from app.models.message import Message, MessageReceipt
 from app.models.device import Device
 from app.models.user import User
 from app.models.conversation import ConversationMember
@@ -42,8 +42,8 @@ async def get_messages(
 ) -> list[dict]:
     query = (
         select(Message, Device.user_id, User.login_id)
-        .join(Device, Message.sender_device_id == Device.id)
-        .join(User, Device.user_id == User.id)
+        .outerjoin(Device, Message.sender_device_id == Device.id)
+        .outerjoin(User, Device.user_id == User.id)
         .where(Message.conversation_id == conversation_id)
     )
     if cursor:
@@ -61,17 +61,55 @@ async def get_messages(
             encoded = payload.decode("utf-8")
         else:
             encoded = payload
+        created_at = msg.created_at
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
         messages.append({
             "id": str(msg.id),
             "client_message_id": msg.client_message_id,
             "conversation_id": str(msg.conversation_id),
             "sender_device_id": str(msg.sender_device_id),
-            "sender_id": str(sender_user_id),
-            "sender_login_id": sender_login_id,
+            "sender_id": str(sender_user_id) if sender_user_id else "",
+            "sender_login_id": sender_login_id or "",
             "encrypted_payload": encoded,
             "protocol_version": msg.protocol_version,
             "server_sequence": msg.server_sequence,
-            "created_at": msg.created_at.isoformat(),
+            "created_at": created_at.isoformat(),
             "status": "delivered",
         })
     return messages
+
+
+async def upsert_receipt(
+    db: AsyncSession,
+    message_id: uuid.UUID,
+    recipient_device_id: uuid.UUID,
+    delivered: bool = False,
+    read: bool = False,
+) -> MessageReceipt:
+    now = datetime.now(timezone.utc)
+    result = await db.execute(
+        select(MessageReceipt).where(
+            MessageReceipt.message_id == message_id,
+            MessageReceipt.recipient_device_id == recipient_device_id,
+        )
+    )
+    receipt = result.scalar_one_or_none()
+    if receipt is None:
+        receipt = MessageReceipt(
+            message_id=message_id,
+            recipient_device_id=recipient_device_id,
+            delivered_at=now if (delivered or read) else None,
+            read_at=now if read else None,
+        )
+        db.add(receipt)
+    else:
+        if delivered and receipt.delivered_at is None:
+            receipt.delivered_at = now
+        if read:
+            if receipt.delivered_at is None:
+                receipt.delivered_at = now
+            if receipt.read_at is None:
+                receipt.read_at = now
+    await db.flush()
+    return receipt

@@ -3,7 +3,9 @@ from fastapi import APIRouter, Depends, HTTPException, Response, Request, Cookie
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.schemas.auth import RegisterRequest, LoginRequest
-from app.services.auth_service import register_user, authenticate_user, create_session, refresh_session
+from app.services.auth_service import (
+    register_user, authenticate_user, create_session, refresh_session, revoke_all_sessions
+)
 from app.security.rate_limit import limiter
 from app.config import get_settings
 from app.api.v1.deps import get_current_user_and_device
@@ -41,7 +43,7 @@ async def register(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        user, login_id = await register_user(db, body.password, body.login_id)
+        user, login_id = await register_user(db, body.password, body.login_id, body.username)
         access_token, raw_refresh = await create_session(db, user.id, None)
         await db.commit()
     except ValueError as e:
@@ -52,6 +54,7 @@ async def register(
         "user": {
             "id": str(user.id),
             "login_id": user.login_id,
+            "username": user.username,
             "status": user.status.value,
             "created_at": user.created_at.isoformat(),
         },
@@ -80,6 +83,7 @@ async def login(
         "user": {
             "id": str(user.id),
             "login_id": user.login_id,
+            "username": user.username,
             "status": user.status.value,
             "created_at": user.created_at.isoformat(),
         },
@@ -109,6 +113,7 @@ async def refresh(
         "user": {
             "id": str(user.id),
             "login_id": user.login_id,
+            "username": user.username,
             "status": user.status.value,
             "created_at": user.created_at.isoformat(),
         },
@@ -155,3 +160,16 @@ async def logout(
 
     response.delete_cookie(REFRESH_COOKIE, path="/api/v1/auth")
     return {"message": "Logged out successfully"}
+
+
+@router.post("/logout-all")
+async def logout_all(
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    user_and_device: tuple[User, str] = Depends(get_current_user_and_device),
+):
+    user, _ = user_and_device
+    await revoke_all_sessions(db, user.id)
+    await db.commit()
+    response.delete_cookie(REFRESH_COOKIE, path="/api/v1/auth")
+    return {"message": "All sessions revoked"}

@@ -3,27 +3,29 @@
 @layer base {
   :root {
     --color-bg-primary: #ffffff;
-    --color-bg-secondary: #f8fafc;
+    --color-bg-secondary: #f4f7fb;
     --color-bg-card: #ffffff;
-    --color-text-primary: #0f172a;
-    --color-text-secondary: #64748b;
-    --color-accent: #6366f1;
-    --color-accent-hover: #4f46e5;
-    --color-border: #e2e8f0;
-    --color-bubble-sent: #6366f1;
-    --color-bubble-received: #f1f5f9;
+    --color-text-primary: #0a1f44;
+    --color-text-secondary: #526585;
+    --color-accent: #1579e6;
+    --color-accent-hover: #0f62c0;
+    --color-navy: #0a1f44;
+    --color-border: #dce5f2;
+    --color-bubble-sent: #1579e6;
+    --color-bubble-received: #eef3fa;
   }
   .dark {
-    --color-bg-primary: #090d16;
-    --color-bg-secondary: #0f172a;
-    --color-bg-card: #131d31;
-    --color-text-primary: #f8fafc;
-    --color-text-secondary: #94a3b8;
-    --color-accent: #818cf8;
-    --color-accent-hover: #6366f1;
-    --color-border: #1e293b;
-    --color-bubble-sent: #6366f1;
-    --color-bubble-received: #1e293b;
+    --color-bg-primary: #061021;
+    --color-bg-secondary: #0a1933;
+    --color-bg-card: #0e2244;
+    --color-text-primary: #f1f5fb;
+    --color-text-secondary: #8ea3c4;
+    --color-accent: #3b93f5;
+    --color-accent-hover: #1579e6;
+    --color-navy: #0a1f44;
+    --color-border: #1a335c;
+    --color-bubble-sent: #1579e6;
+    --color-bubble-received: #142a4f;
   }
   * {
     box-sizing: border-box;
@@ -35,6 +37,7 @@
     margin: 0;
     background-color: var(--color-bg-primary);
     color: var(--color-text-primary);
+    overscroll-behavior-y: contain;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, "Fira Sans", "Droid Sans", "Helvetica Neue", sans-serif;
     -webkit-font-smoothing: antialiased;
   }

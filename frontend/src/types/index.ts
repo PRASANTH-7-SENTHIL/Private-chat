@@ -1,6 +1,7 @@
 export interface User {
   id: string;
   login_id: string;
+  username?: string | null;
   loginId?: string;
   status: 'active' | 'inactive' | 'blocked';
   created_at: string;
@@ -85,6 +86,7 @@ export interface ContactRequest {
 export interface Contact {
   id: string;
   login_id: string;
+  username?: string | null;
   status: string;
   conversation_id?: string;
 }

@@ -21,8 +21,9 @@ async def handle_websocket(
 ) -> None:
     await manager.connect(websocket, user_id)
 
-    # Broadcast presence to connected contacts
+    # Broadcast presence to connected contacts and send initial snapshot of online peers
     await _broadcast_presence(db, user_id, online=True)
+    await _send_initial_presence(websocket, db, user_id)
 
     try:
         while True:
@@ -57,9 +58,15 @@ async def handle_websocket(
                 await _handle_message_send(websocket, user_id, device_id, payload, db)
 
             elif event_type == ClientEvent.MESSAGE_READ:
-                await _handle_message_read(websocket, user_id, payload, db)
+                await _handle_message_read(websocket, user_id, device_id, payload, db)
 
-            elif event_type == ClientEvent.SYNC_REQUEST:
+            elif event_type in (ClientEvent.TYPING_START, ClientEvent.TYPING_STOP):
+                await _handle_typing(websocket, user_id, event_type, payload, db)
+
+            elif event_type == ClientEvent.THEME_UPDATE:
+                await _handle_theme_update(websocket, user_id, payload, db)
+
+            elif event_type in (ClientEvent.SYNC_REQUEST, ClientEvent.CONVERSATION_SYNC):
                 await _handle_sync_request(websocket, user_id, payload, db)
 
             elif event_type == ClientEvent.PRESENCE_UPDATE:
@@ -112,19 +119,24 @@ async def _handle_message_send(
         }))
         return
 
-    # Resolve device_id (if not in token/ticket, resolve user's primary active device)
+    # Resolve a real persisted device_id (tokens created before device registration carry a random UUID)
+    from app.models.device import Device
     dev_uuid = None
     if device_id:
         try:
-            dev_uuid = uuid.UUID(device_id)
+            candidate_uuid = uuid.UUID(device_id)
+            exists_res = await db.execute(
+                select(Device.id).where(Device.id == candidate_uuid, Device.user_id == uuid.UUID(user_id)).limit(1)
+            )
+            if exists_res.scalars().first() is not None:
+                dev_uuid = candidate_uuid
         except ValueError:
             pass
     if not dev_uuid:
-        from app.models.device import Device
         dev_res = await db.execute(
-            select(Device).where(Device.user_id == uuid.UUID(user_id), Device.revoked_at.is_(None)).order_by(Device.created_at.desc())
+            select(Device).where(Device.user_id == uuid.UUID(user_id), Device.revoked_at.is_(None)).order_by(Device.created_at.desc()).limit(1)
         )
-        active_dev = dev_res.scalar_one_or_none()
+        active_dev = dev_res.scalars().first()
         if active_dev:
             dev_uuid = active_dev.id
         else:
@@ -185,6 +197,10 @@ async def _handle_message_send(
     )
     recipients = members_result.scalars().all()
 
+    msg_created_at = msg.created_at
+    if msg_created_at.tzinfo is None:
+        msg_created_at = msg_created_at.replace(tzinfo=timezone.utc)
+
     new_msg_payload = {
         "id": str(msg.id),
         "client_message_id": str(client_message_id),
@@ -195,7 +211,7 @@ async def _handle_message_send(
         "encrypted_payload": encrypted_payload,
         "protocol_version": protocol_version,
         "server_sequence": msg.server_sequence,
-        "created_at": msg.created_at.isoformat(),
+        "created_at": msg_created_at.isoformat(),
         "status": "delivered",
     }
 
@@ -213,6 +229,7 @@ async def _handle_message_send(
 async def _handle_message_read(
     websocket: WebSocket,
     user_id: str,
+    device_id: str,
     payload: dict,
     db: AsyncSession,
 ) -> None:
@@ -224,6 +241,119 @@ async def _handle_message_read(
     except ValueError:
         return
 
+    if not await is_member(db, conv_id, uuid.UUID(user_id)):
+        await websocket.send_text(json.dumps({
+            "type": ServerEvent.ERROR,
+            "payload": {"message": "Unauthorized: Not a member of this conversation"},
+        }))
+        return
+
+    # Persist read receipt when client_message_id or message_id is provided
+    from app.models.device import Device
+    from app.models.message import Message
+    from app.services.message_service import upsert_receipt
+
+    msg_id_str = payload.get("message_id")
+    client_msg_id = payload.get("client_message_id")
+    if msg_id_str or client_msg_id:
+        try:
+            dev_res = await db.execute(
+                select(Device)
+                .where(Device.user_id == uuid.UUID(user_id), Device.revoked_at.is_(None))
+                .order_by(Device.created_at.desc())
+                .limit(1)
+            )
+            reader_dev = dev_res.scalars().first()
+            target_msg = None
+            if msg_id_str:
+                m_res = await db.execute(
+                    select(Message).where(Message.id == uuid.UUID(msg_id_str), Message.conversation_id == conv_id)
+                )
+                target_msg = m_res.scalar_one_or_none()
+            elif client_msg_id:
+                m_res = await db.execute(
+                    select(Message).where(
+                        Message.client_message_id == str(client_msg_id),
+                        Message.conversation_id == conv_id,
+                    )
+                )
+                target_msg = m_res.scalar_one_or_none()
+            if reader_dev and target_msg:
+                await upsert_receipt(db, target_msg.id, reader_dev.id, delivered=True, read=True)
+                await db.commit()
+        except Exception:
+            await db.rollback()
+
+    from app.models.conversation import ConversationMember
+    members_result = await db.execute(
+        select(ConversationMember).where(
+            ConversationMember.conversation_id == conv_id,
+            ConversationMember.user_id != uuid.UUID(user_id),
+        )
+    )
+    event_payload: dict = {
+        "conversation_id": conversation_id_str,
+        "reader_id": user_id,
+    }
+    if client_msg_id:
+        event_payload["client_message_id"] = str(client_msg_id)
+    for member in members_result.scalars().all():
+        await manager.send_to_user(str(member.user_id), ServerEvent.MESSAGE_READ, event_payload)
+
+
+async def _handle_typing(
+    websocket: WebSocket,
+    user_id: str,
+    event_type: str,
+    payload: dict,
+    db: AsyncSession,
+) -> None:
+    conversation_id_str = payload.get("conversation_id")
+    if not conversation_id_str:
+        return
+    try:
+        conv_id = uuid.UUID(conversation_id_str)
+    except ValueError:
+        return
+
+    if not await is_member(db, conv_id, uuid.UUID(user_id)):
+        return
+
+    from app.models.conversation import ConversationMember
+    members_result = await db.execute(
+        select(ConversationMember).where(
+            ConversationMember.conversation_id == conv_id,
+            ConversationMember.user_id != uuid.UUID(user_id),
+        )
+    )
+    out_event = ServerEvent.TYPING_START if event_type == ClientEvent.TYPING_START else ServerEvent.TYPING_STOP
+    for member in members_result.scalars().all():
+        await manager.send_to_user(str(member.user_id), out_event, {
+            "conversation_id": conversation_id_str,
+            "user_id": user_id,
+        })
+
+
+async def _handle_theme_update(
+    websocket: WebSocket,
+    user_id: str,
+    payload: dict,
+    db: AsyncSession,
+) -> None:
+    conversation_id_str = payload.get("conversation_id")
+    if not conversation_id_str:
+        return
+    try:
+        conv_id = uuid.UUID(conversation_id_str)
+    except ValueError:
+        return
+
+    if not await is_member(db, conv_id, uuid.UUID(user_id)):
+        return
+
+    color = payload.get("color")
+    wallpaper = payload.get("wallpaper")
+
     from app.models.conversation import ConversationMember
     members_result = await db.execute(
         select(ConversationMember).where(
@@ -232,9 +362,11 @@ async def _handle_message_read(
         )
     )
     for member in members_result.scalars().all():
-        await manager.send_to_user(str(member.user_id), ServerEvent.MESSAGE_READ, {
+        await manager.send_to_user(str(member.user_id), ServerEvent.THEME_UPDATE, {
             "conversation_id": conversation_id_str,
-            "reader_id": user_id,
+            "color": color,
+            "wallpaper": wallpaper,
+            "updated_by": user_id,
         })
 
 
@@ -260,13 +392,40 @@ async def _handle_sync_request(
 
 
 async def _broadcast_presence(db: AsyncSession, user_id: str, online: bool) -> None:
+    """Only notify users who share at least one conversation with user_id."""
     from app.models.conversation import ConversationMember
+    user_uuid = uuid.UUID(user_id)
+    my_convs = select(ConversationMember.conversation_id).where(ConversationMember.user_id == user_uuid)
     result = await db.execute(
         select(ConversationMember.user_id)
-        .where(ConversationMember.user_id != uuid.UUID(user_id))
+        .where(
+            ConversationMember.conversation_id.in_(my_convs),
+            ConversationMember.user_id != user_uuid,
+        )
     )
     contact_ids = list(set(str(r[0]) for r in result.all()))
-    await manager.broadcast_to_users(contact_ids, ServerEvent.PRESENCE_UPDATE, {
-        "user_id": user_id,
-        "online": online,
-    })
+    if contact_ids:
+        await manager.broadcast_to_users(contact_ids, ServerEvent.PRESENCE_UPDATE, {
+            "user_id": user_id,
+            "online": online,
+        })
+
+
+async def _send_initial_presence(websocket: WebSocket, db: AsyncSession, user_id: str) -> None:
+    """Tell the newly connected user which of their conversation peers are already online."""
+    from app.models.conversation import ConversationMember
+    user_uuid = uuid.UUID(user_id)
+    my_convs = select(ConversationMember.conversation_id).where(ConversationMember.user_id == user_uuid)
+    result = await db.execute(
+        select(ConversationMember.user_id)
+        .where(
+            ConversationMember.conversation_id.in_(my_convs),
+            ConversationMember.user_id != user_uuid,
+        )
+    )
+    for peer_id in set(str(r[0]) for r in result.all()):
+        if manager.is_online(peer_id):
+            await websocket.send_text(json.dumps({
+                "type": ServerEvent.PRESENCE_UPDATE,
+                "payload": {"user_id": peer_id, "online": True},
+            }))

@@ -21,10 +21,14 @@ class Message(Base):
     conversation: Mapped["Conversation"] = relationship("Conversation", back_populates="messages")  # type: ignore[name-defined]
     sender_device: Mapped["Device"] = relationship("Device", back_populates="sent_messages", foreign_keys=[sender_device_id])  # type: ignore[name-defined]
     receipts: Mapped[list["MessageReceipt"]] = relationship("MessageReceipt", back_populates="message", lazy="select")
+    attachments: Mapped[list["Attachment"]] = relationship("Attachment", back_populates="message", lazy="select")  # type: ignore[name-defined]
 
 
 class MessageReceipt(Base):
     __tablename__ = "message_receipts"
+    __table_args__ = (
+        UniqueConstraint("message_id", "recipient_device_id", name="uq_receipt_msg_device"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     message_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("messages.id", ondelete="CASCADE"), nullable=False, index=True)

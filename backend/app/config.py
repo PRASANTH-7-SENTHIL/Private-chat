@@ -12,6 +12,11 @@ class Settings(BaseSettings):
     refresh_token_expire_days: int = 7
     allowed_origins: str = "http://localhost:5173"
     environment: str = "development"
+    s3_endpoint_url: str | None = None
+    s3_bucket: str | None = None
+    s3_access_key: str | None = None
+    s3_secret_key: str | None = None
+    local_upload_dir: str = "./uploads"
 
     @property
     def origins_list(self) -> list[str]:

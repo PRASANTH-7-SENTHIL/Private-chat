@@ -30,26 +30,38 @@ export function LoginPage() {
         password,
       });
 
-      // Ensure local cryptographic keys are generated for this browser session if not already stored
+      // Set auth first so subsequent authenticated API calls carry the Bearer token
       let activeDeviceId = data.device_id;
+      setAuth(data.user, activeDeviceId, data.access_token);
+
+      // Ensure local P-256 cryptographic keys exist for this specific user and match server bundle
       try {
-        const storedIdentity = await encryptionService.getStoredIdentity();
-        if (!storedIdentity) {
-          const { publicKey } = await encryptionService.generateIdentityKeys();
-          const { signedPrekey, signature } = await encryptionService.generateSignedPrekey();
-          const devRes = await devicesApi.register({
-            identity_public_key: publicKey,
-            signed_prekey: signedPrekey,
-            signed_prekey_signature: signature,
-          });
-          activeDeviceId = devRes.data?.id || null;
+        const userId: string = data.user.id;
+        const identity = await encryptionService.getOrCreateIdentity(userId);
+        if (identity && encryptionService.isValidP256PublicKeyHex(identity.publicKeyHex)) {
+          let serverPub: string | null = null;
+          try {
+            const bundleRes = await devicesApi.getKeyBundle(userId);
+            serverPub = bundleRes.data?.identity_public_key || null;
+          } catch {
+            serverPub = null;
+          }
+          if (!serverPub || serverPub.toLowerCase() !== identity.publicKeyHex.toLowerCase()) {
+            const { signedPrekey, signature } = await encryptionService.generateSignedPrekey();
+            const devRes = await devicesApi.register({
+              identity_public_key: identity.publicKeyHex,
+              signed_prekey: signedPrekey,
+              signed_prekey_signature: signature,
+            });
+            activeDeviceId = devRes.data?.id || null;
+            setAuth(data.user, activeDeviceId, data.access_token);
+          }
         }
       } catch (devErr) {
         console.warn('Device key verification warning:', devErr);
       }
 
-      setAuth(data.user, activeDeviceId, data.access_token);
-      toast.success(`Welcome back, ${data.user.login_id || data.user.loginId}!`);
+      toast.success(`Welcome back, ${data.user.username || data.user.login_id || data.user.loginId}!`);
       navigate('/dashboard');
     } catch (err: any) {
       if (err?.response?.status === 429) {

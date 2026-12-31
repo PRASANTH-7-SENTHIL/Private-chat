@@ -8,6 +8,7 @@ import type { Message } from '../types';
 export function useWebSocket() {
   const [status, setStatus] = useState<'connected' | 'disconnected' | 'reconnecting'>('disconnected');
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const currentUserId = useAuthStore((s) => s.user?.id);
   const { addMessage, updateMessageStatus } = useConversationStore();
 
   useEffect(() => {
@@ -27,7 +28,7 @@ export function useWebSocket() {
 
       let decrypted = '';
       try {
-        decrypted = await encryptionService.decrypt(payloadEnc);
+        decrypted = await encryptionService.decrypt(payloadEnc, currentUserId);
       } catch {
         decrypted = '🔒 [Encrypted message]';
       }
@@ -75,7 +76,7 @@ export function useWebSocket() {
       unsubRead();
       wsService.disconnect();
     };
-  }, [isAuthenticated, addMessage, updateMessageStatus]);
+  }, [isAuthenticated, currentUserId, addMessage, updateMessageStatus]);
 
   return { status };
 }

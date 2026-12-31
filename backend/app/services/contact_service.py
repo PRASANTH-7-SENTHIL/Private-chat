@@ -1,8 +1,8 @@
 import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, or_
+from sqlalchemy import select, and_, or_, delete
 from sqlalchemy.orm import selectinload
-from app.models.contact import ContactRequest, ContactStatus
+from app.models.contact import ContactRequest, ContactStatus, Contact, BlockedUser
 from app.models.user import User
 
 
@@ -13,6 +13,18 @@ async def send_contact_request(
 ) -> ContactRequest:
     if sender_id == recipient_id:
         raise ValueError("Cannot send a contact request to yourself")
+
+    # Reject if either user has blocked the other
+    blocked = await db.execute(
+        select(BlockedUser).where(
+            or_(
+                and_(BlockedUser.blocker_id == sender_id, BlockedUser.blocked_id == recipient_id),
+                and_(BlockedUser.blocker_id == recipient_id, BlockedUser.blocked_id == sender_id),
+            )
+        )
+    )
+    if blocked.scalar_one_or_none() is not None:
+        raise ValueError("Cannot send request")
 
     result = await db.execute(
         select(ContactRequest).where(
@@ -71,6 +83,15 @@ async def accept_request(
     if req is None:
         raise ValueError("Request not found or not authorized")
     req.status = ContactStatus.accepted
+
+    # Ensure mutual Contact rows exist in the contacts table
+    for owner_id, peer_id in ((req.sender_id, req.recipient_id), (req.recipient_id, req.sender_id)):
+        exists = await db.execute(
+            select(Contact).where(Contact.user_id == owner_id, Contact.contact_user_id == peer_id)
+        )
+        if exists.scalar_one_or_none() is None:
+            db.add(Contact(user_id=owner_id, contact_user_id=peer_id))
+
     await db.flush()
     return req
 
@@ -99,6 +120,12 @@ async def get_accepted_contacts(
     db: AsyncSession,
     user_id: uuid.UUID,
 ) -> list[User]:
+    # Prefer normalized contacts table, also include legacy accepted ContactRequests
+    c_res = await db.execute(
+        select(Contact.contact_user_id).where(Contact.user_id == user_id)
+    )
+    contact_ids = set(c_res.scalars().all())
+
     result = await db.execute(
         select(ContactRequest).where(
             or_(
@@ -108,15 +135,38 @@ async def get_accepted_contacts(
             ContactRequest.status == ContactStatus.accepted,
         )
     )
-    requests = result.scalars().all()
-    contact_ids = [
-        r.recipient_id if r.sender_id == user_id else r.sender_id
-        for r in requests
-    ]
+    for r in result.scalars().all():
+        contact_ids.add(r.recipient_id if r.sender_id == user_id else r.sender_id)
+
     if not contact_ids:
         return []
-    users_result = await db.execute(select(User).where(User.id.in_(contact_ids)))
+    users_result = await db.execute(select(User).where(User.id.in_(list(contact_ids))))
     return list(users_result.scalars().all())
+
+
+async def remove_contact(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    contact_id: uuid.UUID,
+) -> None:
+    await db.execute(
+        delete(Contact).where(
+            or_(
+                and_(Contact.user_id == user_id, Contact.contact_user_id == contact_id),
+                and_(Contact.user_id == contact_id, Contact.contact_user_id == user_id),
+            )
+        )
+    )
+    await db.execute(
+        delete(ContactRequest).where(
+            or_(
+                and_(ContactRequest.sender_id == user_id, ContactRequest.recipient_id == contact_id),
+                and_(ContactRequest.sender_id == contact_id, ContactRequest.recipient_id == user_id),
+            ),
+            ContactRequest.status == ContactStatus.accepted,
+        )
+    )
+    await db.flush()
 
 
 async def block_contact(
@@ -124,6 +174,21 @@ async def block_contact(
     blocker_id: uuid.UUID,
     blocked_id: uuid.UUID,
 ) -> None:
+    if blocker_id == blocked_id:
+        raise ValueError("Cannot block yourself")
+
+    # Remove mutual contacts
+    await remove_contact(db, blocker_id, blocked_id)
+
+    # Record in blocked_users
+    b_res = await db.execute(
+        select(BlockedUser).where(
+            BlockedUser.blocker_id == blocker_id, BlockedUser.blocked_id == blocked_id
+        )
+    )
+    if b_res.scalar_one_or_none() is None:
+        db.add(BlockedUser(blocker_id=blocker_id, blocked_id=blocked_id))
+
     result = await db.execute(
         select(ContactRequest).where(
             or_(
@@ -136,10 +201,42 @@ async def block_contact(
     if req:
         req.status = ContactStatus.blocked
     else:
-        req = ContactRequest(
+        db.add(ContactRequest(
             sender_id=blocker_id,
             recipient_id=blocked_id,
             status=ContactStatus.blocked,
-        )
-        db.add(req)
+        ))
     await db.flush()
+
+
+async def unblock_contact(
+    db: AsyncSession,
+    blocker_id: uuid.UUID,
+    blocked_id: uuid.UUID,
+) -> None:
+    await db.execute(
+        delete(BlockedUser).where(
+            BlockedUser.blocker_id == blocker_id,
+            BlockedUser.blocked_id == blocked_id,
+        )
+    )
+    await db.execute(
+        delete(ContactRequest).where(
+            ContactRequest.sender_id == blocker_id,
+            ContactRequest.recipient_id == blocked_id,
+            ContactRequest.status == ContactStatus.blocked,
+        )
+    )
+    await db.flush()
+
+
+async def get_blocked_users(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+) -> list[User]:
+    res = await db.execute(
+        select(User)
+        .join(BlockedUser, BlockedUser.blocked_id == User.id)
+        .where(BlockedUser.blocker_id == user_id)
+    )
+    return list(res.scalars().all())

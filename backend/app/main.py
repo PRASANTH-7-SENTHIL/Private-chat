@@ -50,14 +50,17 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(SlowAPIMiddleware)
 
-# CORS configuration
-# Using allow_origin_regex allows any http/https origin while correctly setting the
-# explicit requesting origin in the response header alongside credentials (allow_credentials=True).
-# This strictly complies with browser CORS rules (which forbid Access-Control-Allow-Origin: * with credentials: true).
+# Strict CORS configuration: allow explicit ALLOWED_ORIGINS plus Capacitor Android WebView origins
+_CAPACITOR_ORIGINS = {"https://localhost", "http://localhost", "capacitor://localhost"}
+_allowed_origins = list(dict.fromkeys([o for o in settings.origins_list if o and o != "*"] + list(_CAPACITOR_ORIGINS)))
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o for o in settings.origins_list if o != "*"],
-    allow_origin_regex=r"^https?://.*",
+    allow_origins=_allowed_origins,
+    allow_origin_regex=(
+        r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+        if settings.environment != "production"
+        else r"^https://[a-zA-Z0-9-]+\.onrender\.com$"
+    ),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -87,6 +90,7 @@ async def websocket_endpoint(
     if settings.environment == "production" and origin and settings.origins_list != ["*"]:
         is_allowed = (
             origin in settings.origins_list
+            or origin in _CAPACITOR_ORIGINS
             or ".onrender.com" in origin
             or ".vercel.app" in origin
         )

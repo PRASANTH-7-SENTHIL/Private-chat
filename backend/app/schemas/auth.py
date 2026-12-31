@@ -3,8 +3,19 @@ import re
 
 
 class RegisterRequest(BaseModel):
+    username: str | None = None
     login_id: str | None = None
     password: str
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        stripped = v.strip()
+        if len(stripped) < 2 or len(stripped) > 64:
+            raise ValueError("Username must be between 2 and 64 characters")
+        return stripped
 
     @field_validator("password")
     @classmethod
